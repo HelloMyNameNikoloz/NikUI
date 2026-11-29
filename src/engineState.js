@@ -54,6 +54,49 @@ function validateCurrent(data, root) {
   'STORAGE_UNAVAILABLE');
   createDaemonConfig({ ...data.settings, root });
 }
+const startupFailure = (reason, paths = [], phase = 'state', code = 'STORAGE_UNAVAILABLE') => Object.assign(failure(code || 'STORAGE_UNAVAILABLE', 'Saved engine state is invalid'),
+  { reason, diagnostics: { code: reason, phase, paths } });
+// Every data-dependent refusal createEngineState makes, without side effects.
+// `account` is the engine's resolved Codex account ({home, id}); undefined
+// means no engine is attached (authority-only use).
+function validateStartupState(snapshot, { account, root } = {}) {
+  const data = current(snapshot), at = '$.values["' + DOMAIN + '"]';
+  try { validateCurrent(data, root); }
+  catch (e) {
+    const paths = [];
+    let wholeState = false;
+    try { validateCurrent({ ...data, instances: [], retiredInstances: [] }, root); } catch (_) { wholeState = true; }
+    if (!wholeState && data && Array.isArray(data.instances)) data.instances.forEach((instance, i) => {
+      try { validateCurrent({ ...data, instances: [instance], retiredInstances: [] }, root); } catch (_) { paths.push(at + '.instances[' + i + ']'); }
+    });
+    throw startupFailure(e.code === 'CONFIG_INVALID' ? 'CONFIG_INVALID' : 'ENGINE_STATE_INVALID', paths.length ? paths : [at], 'current', e.code);
+  }
+  try { validateControlState(snapshot.values[CONTROL_STATE]); }
+  catch (e) { throw startupFailure('ENGINE_CONTROL_STATE_INVALID', ['$.values["' + CONTROL_STATE + '"]'], 'control', e.code); }
+  try { require('./wireMutations').validateMutationState(snapshot); }
+  catch (e) { throw startupFailure('ENGINE_MUTATION_STATE_INVALID', ['$.values'], 'mutations', e.code); }
+  if (account?.home) {
+    const saved = snapshot.values[CODEX_ACCOUNT];
+    if (saved && !(saved.home === account.home && saved.id === account.id))
+      throw startupFailure('CODEX_ACCOUNT_MISMATCH', ['$.values["' + CODEX_ACCOUNT + '"].home'], 'codex-account');
+  }
+  if (account !== undefined) {
+    const unbound = [];
+    data.instances.forEach((instance, i) => {
+      if (instance.provider === 'codex' && !(account?.home && instance.account === account.home && instance.id === 'cx-' + instance.threadId))
+        unbound.push(at + '.instances[' + i + ']' + (instance.id === 'cx-' + instance.threadId ? '.account' : '.threadId'));
+    });
+    if (unbound.length) throw startupFailure('CODEX_ACCOUNT_UNBOUND', unbound, 'codex-account');
+  }
+  try { validateOutbox(snapshot, root); }
+  catch (outboxError) {
+    const paths = snapshot.outbox.map((item, i) => { try { validateOutbox({ ...snapshot, outbox: [item] }, root); return null; } catch (_) { return '$.outbox[' + i + ']'; } }).filter(Boolean);
+    throw startupFailure('ENGINE_OUTBOX_INVALID', paths.length ? paths : ['$.outbox'], 'outbox', outboxError.code);
+  }
+  // Validate restored settings before any process or timer can start.
+  try { createDaemonConfig({ ...data.settings, root }); }
+  catch (e) { throw startupFailure('CONFIG_INVALID', [at + '.settings'], 'settings', e.code); }
+}
 function validateOutbox(state, root) {
   const ids = new Set(), correlations = new Set();
   for (const item of state.outbox) if (Object.hasOwn(item, 'queueId')) {
@@ -145,21 +188,12 @@ async function createEngineState({ authority, engine = null, root, authorize, de
   ready = null, startQueued = false, now = Date.now, timers = { setTimeout, clearTimeout }, settings, refreshSettings = () => {} } = {}) {
   await initializeEngineState(authority, { settings, root });
   const data = current(authority.snapshot());
-  validateCurrent(data, root);
-  validateControlState(authority.snapshot().values[CONTROL_STATE]);
-  require('./wireMutations').validateMutationState(authority.snapshot());
+  // One shared startup validation. The Move importer and move-preflight run
+  // this exact function on the materialised state before any window lets go.
+  validateStartupState(authority.snapshot(), { account: engine ? engine.account : undefined, root });
   if (engine?.account.home) await authority.commit((state) => {
-    const saved = state.values[CODEX_ACCOUNT];
-    requireThat(!saved || saved.home === engine.account.home && saved.id === engine.account.id, 'STORAGE_UNAVAILABLE',
-      'The selected Codex account differs from this single-account authority.');
     state.values[CODEX_ACCOUNT] = { home: engine.account.home, id: engine.account.id };
   });
-  if (engine) for (const instance of data.instances) if (instance.provider === 'codex') {
-    requireThat(instance.account === engine.account.home && instance.id === 'cx-' + instance.threadId, 'STORAGE_UNAVAILABLE');
-  }
-  validateOutbox(authority.snapshot(), root);
-  // Validate restored settings before any process or timer can start.
-  createDaemonConfig({ ...data.settings, root });
   let running = false, disposed = false, admitting = true, projecting = false, pendingMetadata = Promise.resolve();
   let issue = null;
   const drains = new Map(), scheduled = new Map(), writes = new Map(), started = new Set(), capturedSends = new Map(), attached = new Map(), observations = new Set();
@@ -948,4 +982,4 @@ function validateImportedAuthority(state, validateSettings) {
   requireThat(account === undefined || object(account) && typeof account.id === 'string' && account.id.length > 0 && path.isAbsolute(account.home || ''), 'STORAGE_UNAVAILABLE');
 }
 
-module.exports = { DOMAIN, initializeEngineState, createEngineState, allocate, operation, selectedMeta, validateSend, validateImportedAuthority };
+module.exports = { DOMAIN, CODEX_ACCOUNT, validateStartupState, initializeEngineState, createEngineState, allocate, operation, selectedMeta, validateSend, validateImportedAuthority };

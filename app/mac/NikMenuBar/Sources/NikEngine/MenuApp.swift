@@ -61,6 +61,23 @@ import NikCore
         if agentStatus == .notRegistered || agentStatus == .notFound { return }
         try await controller("intentional-stop")
     }
+    /// R52: before an automatic return, the engine must be gone, not merely
+    /// asked to stop: launchd shows no engine PID in two samples in a row.
+    func stopAndWaitForExit() async throws {
+        try? await stop()
+        let label = selection.flavour.engineLabel
+        try await Task.detached {
+            var absent = 0
+            let deadline = Date().addingTimeInterval(15)
+            repeat {
+                let job = try ServiceOwner.loadedJob(label: label)
+                absent = job?.range(of: "(?m)^\\s*pid = [0-9]+$", options: .regularExpression) == nil ? absent + 1 : 0
+                if absent == 2 { return }
+                try await Task.sleep(nanoseconds: 200_000_000)
+            } while Date() < deadline
+            throw IdentityFailure("ENGINE_STOP_TIMEOUT")
+        }.value
+    }
     func registerForCutover() async throws {
         guard selection.isCutoverRehearsal || selection.flavour == .production && installedProduction else { throw IdentityFailure("INSTALL_IN_APPLICATIONS_REQUIRED") }
         try await prepareRegistration(forCutover: true)

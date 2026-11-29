@@ -90,13 +90,13 @@ async function chooseFixedPort(inspect = require('../src/cutoverPort').inspectPo
   }
   throw Error('DISPOSABLE_FIXED_PORT_UNAVAILABLE');
 }
-async function main({ fixedPort = false, legacyContinuity = false, neverExiting = false, rescueContinuity = false } = {}) {
+async function main({ fixedPort = false, legacyContinuity = false, neverExiting = false, rescueContinuity = false, startupFailure = false } = {}) {
   if (legacyContinuity) fixedPort = true;
   if (process.platform !== 'darwin' || process.arch !== 'arm64') throw Error('NATIVE_MAC_REQUIRED');
   absent(); privateDirectory(BASE);
   const home = fs.mkdtempSync(path.join(BASE, 'hB-')), run = fs.mkdtempSync(path.join(BASE, 'cutover-'));
   const app = path.join(run, 'NikUI Dev.app'), root = path.join(home, 'profile'), editor = path.join(home, 'editor');
-  const report = { version: 1, ok: false, native: true, run, home, app, fixedPort: 0, legacyContinuity, neverExiting, rescueContinuity, checks: {}, cleanup: [] };
+  const report = { version: 1, ok: false, native: true, run, home, app, fixedPort: 0, legacyContinuity, neverExiting, rescueContinuity, startupFailure, checks: {}, cleanup: [] };
   const nonce = crypto.randomBytes(16).toString('hex');
   let executable, config, opened = false;
   let operation = 'prepare cutover fixture';
@@ -251,9 +251,23 @@ async function main({ fixedPort = false, legacyContinuity = false, neverExiting 
       report.checks.fixedPortHeldBySelectedLegacyWindow = true;
     }
     atomicJson(path.join(root, 'mac-cutover-request.json'), { version: 1, nonce, cwd: project });
-    atomicJson(path.join(root, 'mac-cutover-reload-request.json'), { nonce });
+    const faultFile = path.join(root, 'mac-cutover-startup-fault.json');
+    // R51: the first Move commits, then the engine refuses to start.
+    if (startupFailure) atomicJson(faultFile, { nonce });
+    else atomicJson(path.join(root, 'mac-cutover-reload-request.json'), { nonce });
     absent(); opened = true; // A lost launch reply must still trigger owned-job cleanup.
     command('/usr/bin/open', ['-n', '--env', 'HOME=' + home, app]);
+    if (startupFailure) {
+      await wait('automatic return after the engine failed to start', () => fs.existsSync(path.join(root, 'mac-cutover-state.json')) &&
+        readPrivateJson(path.join(root, 'mac-cutover-state.json')).stage === 'aborted');
+      report.startupFailureReturn = readPrivateJson(path.join(root, 'mac-cutover-state.json'));
+      assert.equal(readPrivateJson(path.join(root, 'engine-startup-failure.json')).code, 'STORAGE_UNAVAILABLE');
+      assert.equal(report.startupFailureReturn.stageAfterMove, 'legacy restored', 'The app must return without a manual Restore');
+      assert.match(report.startupFailureReturn.automaticReturn || '', /^Move didn't finish — everything is back in VS Code\. \((STORAGE_UNAVAILABLE|ENGINE_START_TIMEOUT)\)$/);
+      assert(!fs.existsSync(path.join(root, 'production-owner.json')), 'Ownership must be back with the editor');
+      report.checks.startupFailureReturnedAutomatically = true;
+      fs.rmSync(faultFile, { force: true });
+    } else {
     await wait('Move admission barrier', () => fs.existsSync(path.join(root, 'mac-cutover-barrier.json')));
     const oldPID = readPrivateJson(path.join(root, 'source-state-2.json')).pid;
     fs.writeFileSync(path.join(root, 'source-reload-2'), '', { mode: 0o600 });
@@ -263,6 +277,7 @@ async function main({ fixedPort = false, legacyContinuity = false, neverExiting 
     });
     report.checks.secondWindowReloadedMidMove = true;
     atomicJson(path.join(root, 'mac-cutover-continue.json'), { nonce });
+    }
     await wait('aborted Move before retry', () => readPrivateJson(path.join(root, 'mac-cutover-state.json')).stage === 'aborted');
     await wait('every seed restored in its own legacy window after abort', () => [1, 2].every((slot) => {
       const state = readPrivateJson(path.join(root, 'source-state-' + slot + '.json'));
@@ -544,7 +559,7 @@ async function main({ fixedPort = false, legacyContinuity = false, neverExiting 
       assert(logs.some((file) => file.endsWith('/exthost.log')), 'Extension host log must be retained even on failure');
     });
     atomicJson(path.join(run, 'result.json'), report);
-    atomicJson('/private/tmp/nik-mac/p3/r' + require('../package.json').macApp.buildNumber + '-native-cutover' + (rescueContinuity ? '-rescue' : neverExiting ? '-never-exiting' : legacyContinuity ? '-continuity' : fixedPort ? '-fixed-port' : '-rehearsal') + '.json', report);
+    atomicJson('/private/tmp/nik-mac/p3/r' + require('../package.json').macApp.buildNumber + '-native-cutover' + (startupFailure ? '-startup-failure' : rescueContinuity ? '-rescue' : neverExiting ? '-never-exiting' : legacyContinuity ? '-continuity' : fixedPort ? '-fixed-port' : '-rehearsal') + '.json', report);
   }
   report.evidence = path.join(run, 'result.json');
   if (!report.ok) process.exitCode = 1;

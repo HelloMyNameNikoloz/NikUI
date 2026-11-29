@@ -470,15 +470,28 @@ private struct CutoverReview: View {
                     Text(code).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                 }
             }
+            if let returned = coordinator.returnMessage {
+                Label(returned, systemImage: "arrow.uturn.backward.circle").font(.headline)
+            }
             if let problem = coordinator.problem {
-                if problem == "SOURCE_RETURN_TARGET_REQUIRED" { Text(explanation(problem)).foregroundStyle(.secondary) }
+                Text(explanation(problem)).foregroundStyle(.secondary)
                 Text(problem).font(.caption.monospaced()).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let cleanup = coordinator.serviceCleanupProblem {
+                Text("Everything is back in VS Code. The engine could not be removed yet: " + cleanup)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
             if let recovery = coordinator.recoveryProblem {
                 Text("Recovery: " + recovery).font(.caption.monospaced()).foregroundStyle(.red).textSelection(.enabled)
             }
             if coordinator.problem == "SERVICE_REQUIRES_APPROVAL" {
                 Button("Open Login Items Settings…") { SMAppService.openSystemSettingsLoginItems() }
+                if coordinator.stage == "approval required" {
+                    Button("Retry After Approval") { Task {
+                        await coordinator.retryStartAfterApproval { try await session.connectAfterEngineStarts() }
+                        if coordinator.stage == "ready" { model.startMonitoring(); dismiss() }
+                    } }.disabled(coordinator.working)
+                }
             }
             if coordinator.working { ProgressView(coordinator.stage) }
             HStack {
@@ -493,6 +506,7 @@ private struct CutoverReview: View {
                         await coordinator.move {
                             try await session.connectAfterEngineStarts()
                         }
+                        if coordinator.stage == "engine running" { model.startMonitoring() }
                         if coordinator.stage == "ready" { model.startMonitoring(); dismiss() }
                     } else { await coordinator.handBack(); model.refreshRegistration() }
                 } }

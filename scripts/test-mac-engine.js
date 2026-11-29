@@ -172,7 +172,7 @@ async function main({ regressions = false, menubar = false, acceptanceP2 = false
       const npm = await regression(process.execPath, [path.join(REPO, 'test/run.js')], path.join(run, 'npm-test.log'),
         // The complete multi-window crash matrix is larger than P2's suite.
         // Keep a finite allowance for it and retain its exact progress stage.
-        { ...testEnv, NIKUI_TEST_PROGRESS: '1' }, 15 * 60 * 1000);
+        { ...testEnv, NIKUI_TEST_PROGRESS: '1' }, 25 * 60 * 1000);
       report.npm = npm.match(/(\d+\/\d+) checks passed/)?.[1]; assert(report.npm);
       const cache = path.join(run, 'swift-module-cache'); privateDirectory(cache);
       report.stage = 'nikCoreRegressions'; write();

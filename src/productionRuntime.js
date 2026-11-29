@@ -62,8 +62,8 @@ async function startProductionRuntime({ selection, secretAdapter, dependencies =
   })();
   try {
     const imported = await importer.openCommitted({ writerOptions }), state = imported.state, store = imported.store;
-    const selected = state.sources.find((s) => s.id === imported.transfer.selection.source) || state.sources[0];
-    const mergedSettings = { ...selected.settings, projects: [...new Map(state.sources.flatMap((s) => s.settings.projects).map((p) => [p.root, p])).values()] };
+    const startup = require('./engineStartupCheck'), inputs = startup.startupInputs(state, imported.transfer.selection.source);
+    const { selected, mergedSettings } = inputs;
     const stateGenerationFile = path.join(selection.root, 'production-state-generation.json');
     const priorState = privateFile(stateGenerationFile, { optional: true }) ? require('./daemonPaths').readPrivateJson(stateGenerationFile) : null;
     if (priorState && priorState.generation !== ownership.record.generation && fs.existsSync(paths.state))
@@ -82,16 +82,11 @@ async function startProductionRuntime({ selection, secretAdapter, dependencies =
       sources: imported.transfer.sources.map((s) => s.state), ...(dependencies.keeperFactory ? { factory: dependencies.keeperFactory } : {}) });
     composition = await createProductionComposition({ selection: { ...selection, flavour: 'prod' }, generation,
       ownership: { ...ownership, generation, assertCurrent }, context: mirrors, secretStore: store, settings,
-      approvedProjects: [...new Set(state.sources.flatMap((s) => s.settings.projects.map((p) => p.root)))],
-      codexHome: path.join(selection.home, settings.get('codexAccount') === 'personal' ? '.codex' : '.codex-work'),
+      approvedProjects: inputs.approvedProjects, codexHome: startup.engineCodexHome(selection.home, settings.get('codexAccount')),
       selectedPins: store.get('nikd.selection'), dependencies: { ...dependencies, ...(keeper ? { keeperSpawn: keeper.spawner() } : {}) } });
     const engine = composition.engine;
     if (engine.ledger && !fs.existsSync(engine.ledger.file)) engine.ledger.data = structuredClone(state.ledger);
-    const initial = state.authority ? structuredClone(state.authority) : { v: 1, engineId: crypto.randomBytes(16).toString('hex'),
-      scope: crypto.randomBytes(16).toString('hex'), clockHighWater: Date.now(), entries: [], outbox: [], values: {} };
-    if (!initial.values[DOMAIN] || !state.completeAuthority) initial.values[DOMAIN] = { v: 1, nextEntity: initial.values[DOMAIN]?.nextEntity || 0,
-      instances: state.instances.map(({ queue, ...meta }) => meta), retiredInstances: [],
-      folders: mergeFolders(state.sources), settings: mergedSettings, account: { ...selected.account, knownReset: null } };
+    const initial = startup.initialAuthority(state, inputs);
     authority = await openAuthority({ file: path.join(paths.state, 'authority.jsonl'), initialState: initial });
     if (!authority.status().writable) throw fail('AUTHORITY_UNAVAILABLE', 'Current receipt authority is unavailable');
     dependencies.fault?.('runtime:authority-open');
@@ -135,8 +130,7 @@ async function startProductionRuntime({ selection, secretAdapter, dependencies =
       const prior = authority.snapshot().entries.find((entry) => entry.mid === mid && entry.principal === 'local:legacy' && entry.target === target);
       const answer = await currentState.dispatch({ authenticated: true, principal: 'local:legacy', target, role: 'conversation',
         seat: { id: 'legacy-import', local: true, control: true, editor: false } }, {
-        type: 'send', text: item.text, ...(item.sent ? { sent: item.sent } : {}), attachments: item.attachments || [],
-        snippets: item.snippets || [], scope: authority.snapshot().scope, mid,
+        ...startup.legacyQueueMessage(item), scope: authority.snapshot().scope, mid,
         issuedAt: prior?.issuedAt ?? Math.max(Date.now(), authority.snapshot().clockHighWater) });
       if (answer?.outcome === 'rejected') throw fail('IMPORT_QUEUE_REFUSED', 'A legacy queued input could not be admitted');
     }
@@ -189,7 +183,7 @@ async function startProductionRuntime({ selection, secretAdapter, dependencies =
     devices = createLocalDeviceEnrollment({ authority, devices: engine.delivery.devices, identity: engine.delivery.identity,
       engine: info, generation, port: () => remote.port, running: () => running });
     const routes = require('./routeContinuity').transferredRoutes(state.sources);
-    await composition.start(); await remote.start(routes[0]?.localPort ?? settings.get('remote.port', 4517), { exactly: true });
+    await composition.start(); await remote.start(dependencies.listenPort ?? routes[0]?.localPort ?? settings.get('remote.port', 4517), { exactly: true });
     exposure = await require('./routeContinuity').attachRoutes({ sources: state.sources, remote,
       ...(dependencies.tailscale ? { tailscale: dependencies.tailscale } : {}) });
     phase = 'running'; running = true; currentState.start();

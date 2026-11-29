@@ -80,19 +80,21 @@ async function productionFixture(count = 1) {
       return source;
     }
     let exported;
+    const exportNow = () => exportSelectedContext({ context: source.context, engine, settings: capturedSettings(slot.vscode, engine, profile),
+          provenance: { profile, workspace, rawScope: 'workspace' }, selection: { fingerprint: identity.fingerprint,
+            applicationServerKey: vapid.applicationServerKey }, secrets,
+          files: { sessions: () => engine.manager.list.map((s) => s.snapshot()), keeper: () => null,
+            sourceFolders: () => require('../../src/sourceWorkspace').roots(slot.vscode.workspace),
+            // As the real window records it (legacyExtensionSource.listen).
+            codexAccount: () => slot.codexAccount || { version: 1, home: engine?.account?.home || null } }, keeper: { metaVersion: 1, runs: [] } });
     await source.listen({
       review: async () => ({ ready: true, blockers: [], fingerprint: identity.fingerprint,
         listener: { configuredPort: user['remote.port'], listening: false, port: 0 },
         hostInventory: { complete: true, pids: slots.filter((s) => s.source).map(() => process.pid), windows: slots.filter((s) => s.source).length },
         conversations: engine?.manager.list.length || 0, queues: 0, devices: 0 }),
       closeAdmission() { require('../../src/legacyExtensionSource').saveSnapshots(source, engine); }, cancel() {}, drain() {}, flush: () => engine?.flush(),
-      async detach() {
-        exported = await exportSelectedContext({ context: source.context, engine, settings: capturedSettings(slot.vscode, engine, profile),
-          provenance: { profile, workspace, rawScope: 'workspace' }, selection: { fingerprint: identity.fingerprint,
-            applicationServerKey: vapid.applicationServerKey }, secrets,
-          files: { sessions: () => engine.manager.list.map((s) => s.snapshot()), keeper: () => null,
-            sourceFolders: () => require('../../src/sourceWorkspace').roots(slot.vscode.workspace) }, keeper: { metaVersion: 1, runs: [] } });
-      },
+      preflight: () => exportNow(),
+      async detach() { exported = await exportNow(); },
       async releaseResources() { await engine.dispose(); return { released: true, owned: ['fixture-window'] }; },
       exportState: () => exported, becomeClient() {},
       ...importers, importShared: async (state, member) => { slot.returned = state; await importers.importShared(state, member); },

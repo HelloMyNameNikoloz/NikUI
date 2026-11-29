@@ -172,6 +172,9 @@ function validateSource(state, scope) {
   }
   insist(Object.keys(state.files).length === Object.keys(state.fileHashes).length && Object.entries(state.files).every(([name, value]) =>
     /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(name) && state.fileHashes[name] === hash(value)), 'EXPORT_FILE_HASH');
+  const codexAccount = state.files.codexAccount;
+  insist(codexAccount === undefined || exactKeys(codexAccount, ['version', 'home']) && codexAccount.version === 1 &&
+    (codexAccount.home === null || text(codexAccount.home) && path.isAbsolute(codexAccount.home)), 'EXPORT_CODEX_ACCOUNT_INVALID');
   insist(exactKeys(state.selection, ['fingerprint', 'applicationServerKey']) && text(state.selection.fingerprint) && text(state.selection.applicationServerKey), 'EXPORT_IDENTITY_INVALID');
   selectedPins(state);
   for (const [name, value] of Object.entries(state.secrets)) {
@@ -329,9 +332,10 @@ function selectedLedger(sources) {
 }
 function materialize(v) {
   const instances = new Map();
+  const { bindCodexAccount } = require('./engineStartupCheck');
   for (const s of v.sources) for (const instance of s.state.instances) {
     const old = instances.get(instance.id);
-    if (!old) { instances.set(instance.id, clone(instance)); continue; }
+    if (!old) { instances.set(instance.id, clone(bindCodexAccount(instance, s.state.files.codexAccount))); continue; }
     for (const k of ['totalCost', 'turns', 'errors', 'interrupts', 'compactions'])
       if (old[k] !== undefined || instance[k] !== undefined) old[k] = Math.max(old[k] || 0, instance[k] || 0);
     if (old.usage || instance.usage) old.usage = Object.fromEntries([...new Set([...Object.keys(old.usage || {}), ...Object.keys(instance.usage || {})])]
@@ -361,7 +365,7 @@ function createGenerationImporter({ root, target, owner, secretAdapter, testOnly
   insist(testOnly === true, 'PRODUCTION_CUTOVER_DISABLED');
   return createSelectedImporter({ root, target, owner, secretAdapter, activate, fault, maxImports });
 }
-function createSelectedImporter({ root, target, owner, secretAdapter, activate = () => {}, fault = () => {}, maxImports = 512 } = {}) {
+function createSelectedImporter({ root, target, owner, secretAdapter, activate = () => {}, fault = () => {}, maxImports = 512, startupCheck = null } = {}) {
   insist(Number.isSafeInteger(maxImports) && maxImports > 0 && maxImports <= 512, 'IMPORT_CAPACITY');
   insist(key(target) && owner && secretAdapter && typeof activate === 'function', 'IMPORT_TARGET_REQUIRED');
   insist(validService(secretAdapter.service) &&
@@ -461,7 +465,9 @@ function createSelectedImporter({ root, target, owner, secretAdapter, activate =
         if (old) {
           insist(old.hash === envelope.hash, 'IMPORT_ID_CONFLICT');
           insist(!['discarding', 'discarded'].includes(old.phase), 'IMPORT_DISCARDED');
-          if (old.phase !== 'preparing') { verified(old); return clone(old.receipt); }
+          // R52: every import attempt runs the engine's startup check, also a
+          // retry over a record an older build wrote without one.
+          if (old.phase !== 'preparing') { if (startupCheck) startupCheck(old.initial, v); verified(old); return clone(old.receipt); }
         }
         owner.verifyExport(envelope);
         const status = owner.status();
@@ -470,6 +476,9 @@ function createSelectedImporter({ root, target, owner, secretAdapter, activate =
         insist(!saved.current || saved.current === v.transition || prior?.phase === 'discarded' ||
           prior?.phase === 'started' && prior.receipt.generation < v.sourceGeneration && status.by !== target, 'IMPORT_TARGET_OCCUPIED');
         const split = partition(v), initial = materialize(v), receipt = receiptFor(v, envelope.hash);
+        // Exactly the engine's startup validation, before anything is
+        // recorded or committed: a refusal here aborts Move to the window.
+        if (startupCheck) startupCheck(initial, v);
         const record = old || { id: v.transition, hash: envelope.hash, account: accountFor(v.transition), service: secretAdapter.service,
           backend: secretAdapter.backend, evidenceAccount: evidenceFor(v.transition), secretHash: hash(split.evidence), runtimeHash: hash(split.values), transfer: split.transfer, template: orderTemplate(v),
           initial, initialHash: hash(initial), state: clone(initial), receipt, phase: 'preparing' };

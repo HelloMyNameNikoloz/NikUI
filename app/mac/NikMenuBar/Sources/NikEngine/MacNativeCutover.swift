@@ -50,7 +50,11 @@ import NikMacIdentity
             if coordinator.stage != "ready" {
                 evidence["reloadInterruptedMove"] = .string(coordinator.problem ?? "CUTOVER_UNAVAILABLE")
                 evidence["reloadInterruptedMoveDiagnostics"] = .object(coordinator.problemDiagnostics.mapValues(JSONValue.string))
-                await coordinator.restoreVSCode()
+                // R51: a failure after commit must already be back in VS Code
+                // without anyone pressing Restore.
+                evidence["stageAfterMove"] = .string(coordinator.stage)
+                evidence["automaticReturn"] = coordinator.returnMessage.map(JSONValue.string) ?? .null
+                if coordinator.stage != "legacy restored" { await coordinator.restoreVSCode() }
                 // The external rehearsal must prove both newly activated
                 // legacy windows recovered their seeds before another Move.
                 try write("aborted")

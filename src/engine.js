@@ -66,7 +66,10 @@ function createEngine({ context, settings, paths, spawner, nextId, durable, code
   const home = resolvedPath(paths.home, io);
   const projects = resolvedPath(paths.projects, io);
   const unavailable = codex.unavailableReason || null;
-  const account = unavailable ? null : resolvedPath(codex.home, io);
+  // R52: in production a missing Codex tool makes Codex chats unrunnable, not
+  // unowned (codex.keepAccount). The account home stays bound so legacy and
+  // imported Codex chats still validate. Isolated/test graphs stay unbound.
+  const account = unavailable && !(codex.keepAccount && codex.home) ? null : resolvedPath(codex.home, io);
   if (!unavailable && !codex.codexPath) throw new Error('A resolved Codex executable is required');
   if (!unavailable && typeof codex.spawnFn !== 'function') throw new Error('An injected Codex spawner is required');
   const appAccount = !unavailable && account === resolvedPath(path.join(home, '.codex'), io);

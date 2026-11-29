@@ -11,7 +11,7 @@ const { createParticipantGate } = require('./engineTransfer');
 const insist = (ok, code) => { if (!ok) throw fail(code, code); };
 const sourceDirectory = (home) => path.join(home, 'Library/Application Support/NikUI/sources');
 const profileID = (storage) => hash(path.resolve(storage));
-const SOURCE_BUILD = 'p3-source-v14';
+const SOURCE_BUILD = 'p3-source-v15';
 function processProofs(pids, run = require('child_process').spawnSync) {
   const result = run('/bin/ps', ['-p', [...new Set(pids)].join(','), '-o', 'pid=,lstart=,command='],
     { encoding: 'utf8', timeout: 2000, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } });
@@ -194,6 +194,12 @@ function createLegacyActivation(context, { home, install, workspace, directory =
             const receipt = context.globalState.get(require('./cutoverRecovery').pendingKey(request.workspace));
             insist(receipt?.profile === profile && receipt.install === install, 'RESTORE_SCOPE_MISMATCH');
             return { ok: true, ...await require('./cutoverRecovery').forget(context, request.workspace, request) };
+          }
+          if (request.op === 'source.preflight') {
+            // Read-only: no join, no fence, no admission change.
+            insist(mode === 'legacy' && typeof adapters.preflight === 'function', 'SOURCE_OPERATION_UNAVAILABLE');
+            insist(request.profile === profile && request.install === install, 'SOURCE_SELECTION_CHANGED');
+            return { ok: true, exported: await adapters.preflight() };
           }
           if (request.op === 'source.join') {
             restoring = null;

@@ -55,6 +55,18 @@ function createMacPower({ launch = spawn, platform = process.platform, pid = pro
   };
 }
 
+// Data-dependent composition inputs. Shared with the Move importer and
+// move-preflight, so a state the engine would refuse here never commits.
+const approvedProject = (cwd) => typeof cwd === 'string' && path.isAbsolute(cwd) && path.resolve(cwd) === cwd;
+function checkProductionDirectory(directory) {
+  noSymlinks(directory); insist(fs.statSync(directory).isDirectory(), 'PRODUCTION_PATH_UNAVAILABLE');
+}
+function checkProductionInputs({ root, account, approvedProjects, codexHome }) {
+  insist(Array.isArray(approvedProjects) && approvedProjects.length > 0 && approvedProjects.every(approvedProject), 'PROJECT_APPROVAL_REQUIRED');
+  insist([path.join(account, '.codex'), path.join(account, '.codex-work')].includes(codexHome), 'CODEX_ACCOUNT_SELECTION_REQUIRED');
+  for (const directory of [root, codexHome, ...approvedProjects]) checkProductionDirectory(directory);
+}
+
 async function createProductionComposition({ selection, generation, ownership, context, secretStore, settings,
   approvedProjects, codexHome, selectedPins, log = () => {}, dependencies = {} }) {
   // The factory has no runtime opt-in. Tests inject dependencies and an explicit
@@ -68,16 +80,9 @@ async function createProductionComposition({ selection, generation, ownership, c
   insist(context?.globalState && context?.workspaceState && secretStore && settings && selectedPins, 'CURRENT_STATE_IMPORT_REQUIRED');
   loadIdentity(secretStore, { required: true, fingerprint: selectedPins.fingerprint });
   loadVapid(secretStore, { required: true, applicationServerKey: selectedPins.applicationServerKey });
-  insist(Array.isArray(approvedProjects) && approvedProjects.length > 0 && approvedProjects.every((cwd) =>
-    typeof cwd === 'string' && path.isAbsolute(cwd) && path.resolve(cwd) === cwd), 'PROJECT_APPROVAL_REQUIRED');
-  insist([path.join(account, '.codex'), path.join(account, '.codex-work')].includes(codexHome), 'CODEX_ACCOUNT_SELECTION_REQUIRED');
-  for (const directory of [selection.root, codexHome, ...approvedProjects]) {
-    noSymlinks(directory); insist(fs.statSync(directory).isDirectory(), 'PRODUCTION_PATH_UNAVAILABLE');
-  }
+  checkProductionInputs({ root: selection.root, account, approvedProjects, codexHome });
   privateDirectory(selection.root, false);
-  const configured = { node: process.execPath };
-  for (const [name, key] of [['claude', 'claudePath'], ['codex', 'codexPath']]) if (settings.get(key, '')) configured[name] = settings.get(key);
-  const resolver = dependencies.resolver || createToolResolver({ home: account, configured, env: {} });
+  const resolver = dependencies.resolver || productionToolResolver({ home: account, settings });
   const resolved = await resolver.resolveAll();
   ownership.assertCurrent();
   const launch = dependencies.spawn || spawn;
@@ -105,7 +110,7 @@ async function createProductionComposition({ selection, generation, ownership, c
     paths: { home: account, projects: path.join(account, '.claude/projects'), storage: state, codexCache: path.join(state, 'codex-cache') },
     spawner: providerSpawn('claude'),
     codex: { home: codexHome, codexPath: resolved.tools.codex?.path || path.join(selection.root, 'missing-codex'),
-      unavailableReason: resolved.tools.codex?.path ? null : 'TOOL_MISSING: codex', spawnFn: providerSpawn('codex'), env,
+      unavailableReason: resolved.tools.codex?.path ? null : 'TOOL_MISSING: codex', keepAccount: true, spawnFn: providerSpawn('codex'), env,
       args: homeArgs(codexHome, { home: account, computerUse: settings.get('codexComputerUse', false), xcode: settings.get('codexXcode', false) }),
       ...(dependencies.codexCache ? { cache: dependencies.codexCache } : {}) },
     delivery: { create: (services) => createSelectedDelivery({ ...services, selection: { ...selectedPins, store: secretStore },
@@ -127,4 +132,13 @@ async function createProductionComposition({ selection, generation, ownership, c
     async start() { ownership.assertCurrent(); await engine.start(); },
     async dispose() { await engine.dispose(); } };
 }
-module.exports = { productionPaths, createMacPower, createProductionComposition };
+// The engine's tool lookup under launchd: an empty environment, the user's
+// claudePath/codexPath honoured, and the engine's own node first on the
+// children's PATH so a `#!/usr/bin/env node` codex runs without a shell PATH.
+// checkStartup's Codex tool check and the Move rehearsal use this same one.
+function productionToolResolver({ home, settings, node = process.execPath, lookup }) {
+  const configured = { node };
+  for (const [name, key] of [['claude', 'claudePath'], ['codex', 'codexPath']]) if (settings.get(key, '')) configured[name] = settings.get(key);
+  return createToolResolver({ home, configured, env: {}, ...(lookup ? { lookup } : {}) });
+}
+module.exports = { productionToolResolver, productionPaths, createMacPower, createProductionComposition, checkProductionInputs, checkProductionDirectory, approvedProject };

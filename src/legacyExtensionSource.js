@@ -180,6 +180,20 @@ function capturedSettings(vscode, engine, profile) {
   });
   return { version: 1, user, projects, editorScopes: { user: structuredClone(user), projects: scopes } };
 }
+// No return step may write a smaller conversation list into this window
+// than it holds: a conversation is dropped only by an explicit deletion the
+// service recorded. Anything else already here is kept (superset, never loss).
+function preservedInstances(before, incoming, deleted = []) {
+  const ids = new Set(incoming.map((s) => s?.id)), gone = new Set(deleted || []);
+  const kept = (Array.isArray(before) ? before : []).filter((s) => s && typeof s.id === 'string' && !ids.has(s.id) && !gone.has(s.id));
+  return kept.length ? [...incoming, ...structuredClone(kept)] : incoming;
+}
+// The return's snapshots plus any existing snapshot of a preserved chat.
+function mergedSnapshots(existing, incoming = [], preservedIDs = []) {
+  const ids = new Set((incoming || []).map((s) => s?.id)), keep = new Set(preservedIDs);
+  const kept = (Array.isArray(existing) ? existing : []).filter((s) => s && keep.has(s.id) && !ids.has(s.id));
+  return [...(incoming || []), ...kept];
+}
 async function listen(source, { context, originalContext = context, vscode, engine, keeper, keeperSnapshot, awake, server, becomeClient, restoreLegacy, transferPanels = () => [] }) {
   let exported, detached = false, serverClosing, requiredSessionIDs = [];
   let wasListening = server?.listening, previousPort = server?.port;
@@ -188,6 +202,23 @@ async function listen(source, { context, originalContext = context, vscode, engi
   let originalSubscriptions = [];
   let keeperReview;
   const returns = returnAdapters(source, originalContext, vscode, engine);
+  const exportCurrent = ({ progress = () => {}, requiredSessionIDs = [], transferKeeper = null } = {}) =>
+    exportSelectedContext({ context, engine, progress, requiredSessionIDs,
+        settings: capturedSettings(vscode, engine, source.profile),
+        provenance: { profile: source.profile, workspace, rawScope: 'selected-profile' },
+        selection: { fingerprint: engine.delivery.identity.fingerprint, applicationServerKey: engine.delivery.vapid.applicationServerKey },
+        secrets: context.secrets,
+        authority: source.authorityFile && fs.existsSync(source.authorityFile) ? { snapshot: () => require('./daemonPaths').readPrivateJson(source.authorityFile).authority } : null,
+        files: { sessions: () => engine.manager.list.map((s) => s.snapshot()), sourceFolders: () => workspaceRoots(vscode.workspace),
+          remoteListener: () => ({ version: 1, listening: !!wasListening, port: previousPort || 0,
+            configuredPort: vscode.workspace.getConfiguration('nikui').get('remote.port', 4517) }),
+          routes: () => server?.sourceRouteRecord?.() ? [server.sourceRouteRecord()] : [],
+          keeper: () => transferKeeper ? { directory: transferKeeper.dir } : null,
+          keepers: () => transferKeeper?.directories || (transferKeeper ? [transferKeeper.dir] : []),
+          // The window's resolved Codex account: legacy Codex chats never
+          // stored one, so import binds them to exactly this account.
+          codexAccount: () => ({ version: 1, home: engine.account?.home || null }) }, keeper: { metaVersion: 1, runs: [] } });
+
   async function blockers() {
     const result = [];
     const details = [];
@@ -253,20 +284,16 @@ async function listen(source, { context, originalContext = context, vscode, engi
       serverClosing = server?.stop();
     }, cancel() {}, drain: () => serverClosing, flush: async () => { engine.flush(); },
     recordPhoneRoute: () => server.recordPhoneRoute(),
+    // Move's first step: the same export, read-only, while this window keeps
+    // owning everything. The coordinator runs engine startup validation on it
+    // before any window joins, quiesces or releases a resource.
+    async preflight() {
+      engine.flush();
+      return exportCurrent({ requiredSessionIDs: (originalContext.workspaceState.get('nikui.sessions.v1') || []).map((s) => s.id) });
+    },
     async detach(progress) {
       const transferKeeper = engine.manager.list.some((s) => s.proc?.kept && !s.proc.released) ? keeper : null;
-      const state = await exportSelectedContext({ context, engine, progress, requiredSessionIDs,
-        settings: capturedSettings(vscode, engine, source.profile),
-        provenance: { profile: source.profile, workspace, rawScope: 'selected-profile' },
-        selection: { fingerprint: engine.delivery.identity.fingerprint, applicationServerKey: engine.delivery.vapid.applicationServerKey },
-        secrets: context.secrets,
-        authority: source.authorityFile && fs.existsSync(source.authorityFile) ? { snapshot: () => require('./daemonPaths').readPrivateJson(source.authorityFile).authority } : null,
-        files: { sessions: () => engine.manager.list.map((s) => s.snapshot()), sourceFolders: () => workspaceRoots(vscode.workspace),
-          remoteListener: () => ({ version: 1, listening: !!wasListening, port: previousPort || 0,
-            configuredPort: vscode.workspace.getConfiguration('nikui').get('remote.port', 4517) }),
-          routes: () => server?.sourceRouteRecord?.() ? [server.sourceRouteRecord()] : [],
-          keeper: () => transferKeeper ? { directory: transferKeeper.dir } : null,
-          keepers: () => transferKeeper?.directories || (transferKeeper ? [transferKeeper.dir] : []) }, keeper: { metaVersion: 1, runs: [] } });
+      const state = await exportCurrent({ progress, requiredSessionIDs, transferKeeper });
       if (wasServing === undefined) delete state.workspace['nikui.remote.wasServing']; else state.workspace['nikui.remote.wasServing'] = wasServing;
       state.inventory.workspace = state.inventory.workspace.filter((e) => e.key !== 'nikui.remote.wasServing');
       if (wasServing !== undefined) state.inventory.workspace.push({ key: 'nikui.remote.wasServing', disposition: 'authoritative' });
@@ -440,15 +467,25 @@ function returnAdapters(source, originalContext, vscode, engine = null) {
           progress();
         }
       }
-      await originalContext.workspaceState.update('nikui.sessions.v1', payload.instances);
+      const instances = preservedInstances(originalContext.workspaceState.get('nikui.sessions.v1'), payload.instances, payload.deletedSessionIDs);
+      await originalContext.workspaceState.update('nikui.sessions.v1', instances);
       await originalContext.workspaceState.update('nikui.folders.v1', payload.folders);
       if (originalContext.workspaceState.get('nikui.remote.wasServing') !== payload.wasServing)
         await originalContext.workspaceState.update('nikui.remote.wasServing', payload.wasServing);
       if (payload.routes?.[0]) await originalContext.workspaceState.update(require('./routeContinuity').ROUTE_KEY, payload.routes[0]);
       const { Durable, placeOf } = require('./durable');
       const durable = new Durable({ dir: originalContext.globalStorageUri.fsPath, place: placeOf(vscode.workspace) });
-      durable.set('nikui.sessions.v1', payload.instances); durable.set('nikui.folders.v1', payload.folders);
-      if (source.snapshotsFile) require('./engineOwner').atomicJson(source.snapshotsFile, { version: 1, sessions: payload.sessions });
+      durable.set('nikui.sessions.v1', instances); durable.set('nikui.folders.v1', payload.folders);
+      if (source.snapshotsFile) {
+        // R52: chats preservedInstances kept must keep their recovery
+        // snapshots too; the payload only carries the chats it returned.
+        const returned = new Set((payload.instances || []).map((s) => s?.id));
+        let existing = [];
+        try { if (fs.existsSync(source.snapshotsFile)) existing = require('./daemonPaths').readPrivateJson(source.snapshotsFile).sessions; }
+        catch (e) { require('./cutoverRecovery').logDiscard(e.code || 'SNAPSHOT_CORRUPT'); }
+        require('./engineOwner').atomicJson(source.snapshotsFile, { version: 1,
+          sessions: mergedSnapshots(existing, payload.sessions, instances.filter((s) => !returned.has(s.id)).map((s) => s.id)) });
+      }
       if (source.listenerFile && payload.listener) require('./engineOwner').atomicJson(source.listenerFile, payload.listener);
       if (source.keeperFile) {
         if (payload.keepers) require('./engineOwner').atomicJson(source.keeperFile, payload.keepers);
@@ -489,4 +526,4 @@ async function listenRecovery(source, { context, vscode }) {
   context.subscriptions.push(source);
 }
 
-module.exports = { prepare, protect, listen, capturedSettings, saveSnapshots, restoreSnapshots, listenClient, listenRecovery, returnAdapters, workspaceReturn, returnedKeeper, returnListener, startReturnedListener };
+module.exports = { mergedSnapshots, preservedInstances, prepare, protect, listen, capturedSettings, saveSnapshots, restoreSnapshots, listenClient, listenRecovery, returnAdapters, workspaceReturn, returnedKeeper, returnListener, startReturnedListener };

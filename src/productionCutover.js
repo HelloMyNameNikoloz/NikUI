@@ -9,12 +9,21 @@ const insist = (v, code) => { if (!v) throw fail(code, code); };
 
 function createProductionCutover({ selection, secretAdapter, sources = (options) => inventory(sourceDirectory(selection.home), options),
   request = sourceRequest, fault = () => {}, checkpoint = async () => {}, inspectPort, returnWaitMs = 5000, helper, offlineDependencies = {},
-  prepareCustody = async () => {}, retireCustody = require('./keeperRescue').retireCustody }) {
+  prepareCustody = async () => {}, retireCustody = require('./keeperRescue').retireCustody, toolResolver }) {
   const file = path.join(selection.root, 'cutover-request.json'), directory = sourceDirectory(selection.home);
   const saved = () => privateFile(file, { optional: true }) ? readPrivateJson(file) : null;
   const save = (state, stage) => { state.stage = stage; atomicJson(file, state); require('./cutoverProgress').note(); fault(stage); };
   const ownerFor = (state) => createOwner({ root: state.ownerRoot, profile: state.profile, install: state.install });
-  const importerFor = (state, owner) => createSelectedImporter({ root: selection.root, target: selection.label, owner, secretAdapter });
+  const startupCheck = (materialized, v) => v.to === 'service' &&
+    require('./engineStartupCheck').checkStartup(materialized, { home: selection.home, root: selection.root, selectedSource: v.selection.source });
+  const importerFor = (state, owner) => createSelectedImporter({ root: selection.root, target: selection.label, owner, secretAdapter, startupCheck });
+  // Move's first step. Every window exports read-only while it still owns
+  // everything; the engine's own startup validation runs on that state.
+  async function preflightSources(live, selectedSource, profile, install) {
+    const exported = [];
+    for (const source of live) exported.push({ member: { id: source.id }, state: (await call(source, { op: 'source.preflight', profile, install })).exported });
+    return require('./movePreflight').checkExports(exported, { home: selection.home, root: selection.root, selectedSource, profile, resolver: toolResolver });
+  }
   const selectedSources = async (state, options) => (await sources(options)).filter((s) => s.profile === state.profile && s.install === state.install).sort((a, b) => a.id.localeCompare(b.id));
   const custodyDirectories = (sources, oldReceipt = false) => [...new Set(sources.flatMap((s) =>
     (s.review?.keeperContinuity?.runs || s.keeperContinuity?.runs || []).filter((r) => r.custodyRequired ||
@@ -165,6 +174,13 @@ function createProductionCutover({ selection, secretAdapter, sources = (options)
       return { ok: true, stage: 'returned', generation: current.owner.generation };
     } finally { importer.dispose(); }
   }
+  // The app's first Move step: the same window exports and engine startup
+  // validation as move(), with no custody, registration or ownership effect.
+  async function checkMove({ profile, token }) {
+    const ready = await review(profile); insist(ready.ready, ready.blockers[0]); insist(ready.token === token, 'SOURCE_SELECTION_CHANGED');
+    const checked = await preflightSources(await selectedSources(ready), ready.sourceID, ready.profile, ready.install);
+    return { ok: true, instances: checked.instances, queued: checked.queued, warnings: checked.warnings };
+  }
   async function move({ profile, token }) {
     let state = saved();
     if (state && ['ready', 'launchable'].includes(state.stage)) {
@@ -173,6 +189,8 @@ function createProductionCutover({ selection, secretAdapter, sources = (options)
     }
     if (!state || ['aborted', 'returned'].includes(state.stage)) {
       const ready = await review(profile); insist(ready.ready, ready.blockers[0]); insist(ready.token === token, 'SOURCE_SELECTION_CHANGED');
+      privateRoot(selection.root);
+      await preflightSources(await selectedSources(ready), ready.sourceID, ready.profile, ready.install);
       const directories = custodyDirectories(ready.sources);
       for (const directory of directories) await prepareCustody(directory);
       privateRoot(selection.root); const ownerRoot = path.join(selection.root, 'o'); privateDirectory(ownerRoot);
@@ -283,10 +301,18 @@ function createProductionCutover({ selection, secretAdapter, sources = (options)
       return { ok: true, stage: 'returned', generation: recovered.owner.generation };
     }
     if (recovered.owner.mode === 'service' && transition?.to === 'service' && transition.phase !== 'released') {
-      const inactive = importerFor(state, owner);
-      try { await inactive.commitRuntimeMember(transition.token); } finally { inactive.dispose(); }
-      await owner.started(transition.token, { generation: recovered.owner.generation, target: selection.label, hash: transition.hash, oldResourcesReleased: true });
-      await owner.release(transition.token); recovered = await owner.recover(); transition = recovered.transition;
+      // R52: the engine never reported started. It may still be starting
+      // (start timeout, launchd retry). Only an engine root we hold proves it
+      // is not; never record "started" on behalf of a live process.
+      let lease;
+      try { lease = await require('./daemonLock').acquireRootLock(privateRoot(selection.root, { create: false })); }
+      catch (e) { throw Object.assign(fail(e.code || 'OWNER_UNPROVEN', 'Stop the engine before returning to VS Code'), { diagnostics: { cause: 'SERVICE_STILL_RUNNING' } }); }
+      try {
+        const inactive = importerFor(state, owner);
+        try { await inactive.commitRuntimeMember(transition.token); } finally { inactive.dispose(); }
+        await owner.started(transition.token, { generation: recovered.owner.generation, target: selection.label, hash: transition.hash, oldResourcesReleased: true });
+        await owner.release(transition.token); recovered = await owner.recover(); transition = recovered.transition;
+      } finally { lease.release(); }
     }
     if (recovered.owner.mode === 'service' && transition?.to !== 'window') {
       const readiness = await handbackReview(); insist(readiness.ready, readiness.blockers[0]);
@@ -398,6 +424,23 @@ function createProductionCutover({ selection, secretAdapter, sources = (options)
       return { ok: true, stage: 'returned', generation: member.generation };
     } finally { importer.dispose(); production.dispose(); offlineLease?.release(); }
   }
+  // R52: after commit the engine may wait for Login Items approval. Waiting
+  // (instead of returning) is safe only while the engine has not started and
+  // every selected window is present and sealed: its chats exported, its
+  // admission closed and its runs held by the prepared custody.
+  async function heldState() {
+    const state = saved();
+    if (!state || state.stage !== 'launchable') return { ok: true, safe: false, reason: 'STAGE' };
+    const live = await selectedSources(state).catch(() => []);
+    if (!state.sources.every((s) => live.some((l) => l.id === s.id))) return { ok: true, safe: false, reason: 'SOURCE_MISSING' };
+    for (const source of live) {
+      let reviewed; try { reviewed = await call(source, { op: 'source.review' }); } catch (_) { reviewed = null; }
+      if (reviewed?.mode !== 'sealed') return { ok: true, safe: false, reason: 'SOURCE_NOT_SEALED' };
+    }
+    const custody = state.custodyDirectories || custodyDirectories(state.sources, true);
+    if (!custody.every((directory) => fs.existsSync(directory))) return { ok: true, safe: false, reason: 'CUSTODY_MISSING' };
+    return { ok: true, safe: true };
+  }
   function canCancelRegistration() {
     const state = saved();
     if (!state) return { ok: true, legacy: !privateFile(path.join(selection.root, 'production-owner.json'), { optional: true }) };
@@ -415,7 +458,7 @@ function createProductionCutover({ selection, secretAdapter, sources = (options)
     for (const directory of directories) await prepareCustody(directory, { repair: true });
     return { ok: true };
   }
-  return { review, recordPhoneRoute, forgetReturn: (value) => exclusive(() => forgetReturn(value)), canCancelRegistration, move: (value) => exclusive(() => move(value)), finish: () => exclusive(finish),
+  return { heldState, review, recordPhoneRoute, forgetReturn: (value) => exclusive(() => forgetReturn(value)), canCancelRegistration, checkMove: (value) => exclusive(() => checkMove(value)), move: (value) => exclusive(() => move(value)), finish: () => exclusive(finish),
     repairCustody: (value) => exclusive(() => repairCustody(value)),
     handbackReview, handback: () => exclusive(handback), restore: () => exclusive(handback), saved };
 }

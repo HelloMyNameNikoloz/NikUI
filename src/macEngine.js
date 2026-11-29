@@ -60,6 +60,10 @@ async function runPackage({ config, selection, adapter, paths, contents }) {
     });
     let dependencies = {};
     if (selection.flavour === 'dev') {
+      // R51 rehearsal: after a committed Move, fail startup the way a real
+      // data refusal did, so the app's automatic return is proved natively.
+      if (config.acceptanceCutover === true && fs.existsSync(path.join(selection.root, 'mac-cutover-startup-fault.json')) &&
+          fs.existsSync(path.join(selection.root, 'production-owner.json'))) throw fail('STORAGE_UNAVAILABLE', 'Rehearsal startup fault');
       // This branch exists only behind the signed development configuration;
       // production validation rejects it before any selected-root effects.
       const fixture = require('./acceptanceFixture').createAcceptanceFixture({ root: selection.root, testOnly: true });

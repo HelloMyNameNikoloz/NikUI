@@ -60,8 +60,9 @@ async function main() {
   if (process.argv.slice(2).join(' ') === '--native --cutover-rehearsal-continuity') return require('./test-mac-cutover').main({ fixedPort: true, legacyContinuity: true });
   if (process.argv.slice(2).join(' ') === '--native --cutover-rehearsal-never-exiting') return require('./test-mac-cutover').main({ fixedPort: true, legacyContinuity: true, neverExiting: true });
   if (process.argv.slice(2).join(' ') === '--native --cutover-rehearsal-rescue') return require('./test-mac-cutover').main({ fixedPort: true, legacyContinuity: true, neverExiting: true, rescueContinuity: true });
+  if (process.argv.slice(2).join(' ') === '--native --cutover-rehearsal-startup-failure') return require('./test-mac-cutover').main({ startupFailure: true });
   if (process.argv.slice(2).join(' ') === '--native --e2e') return require('./test-mac-app-e2e').main();
-  if (process.argv.slice(2).join(' ') !== '--native') throw new Error('Usage: test-mac-app.sh --native [--e2e | --cutover-rehearsal | --cutover-rehearsal-fixed-port | --cutover-rehearsal-continuity] (Claude only)');
+  if (process.argv.slice(2).join(' ') !== '--native') throw new Error('Usage: test-mac-app.sh --native [--e2e | --cutover-rehearsal | --cutover-rehearsal-fixed-port | --cutover-rehearsal-continuity | --cutover-rehearsal-startup-failure] (Claude only)');
   const report = { ok: false, checks: [], cleanup: [] };
   const entries = firstRunEntries();
   report.cleanupRoots = [];
@@ -78,8 +79,9 @@ async function main() {
       if (entry.flavour === 'prod') {
         assert.equal(identity.home, require('os').userInfo().homedir);
         assert.equal(identity.root, path.join(identity.home, 'Library/Application Support/NikUI/engine'));
-        // A pre-existing production profile is outside this rehearsal's scope.
-        assert.equal(rootExisted, false, 'Existing production profile is left alone');
+        // A pre-existing production profile (the user's own, after a real Move
+        // attempt) is outside this rehearsal's scope: leave it and its app alone.
+        if (rootExisted) { (report.skipped ||= []).push({ flavour: 'prod', reason: 'existing production profile left alone' }); continue; }
         const result = spawnSync(entry.executable, ['register'], { encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL' });
         assert.equal(result.status, 1); assert.equal(JSON.parse(result.stdout).code, 'USER_CUTOVER_REQUIRED');
         absent(entry.label);
