@@ -39,6 +39,22 @@ import NikMacCore
         }
         #expect(ServiceOwner.registrationIdentity(job: stopped + "\n\tBTM uuid = DEADBEEF-0000-0000-0000-000000000000\n") == nil)
     }
+    @Test func productionJobWithoutLogPathsHasARegistrationIdentity() throws {
+        // The production agent plist sets no StandardOutPath/StandardErrorPath/
+        // WorkingDirectory, so launchd prints none of those lines. A real Move
+        // failed SERVICE_BUNDLE_MISMATCH because identity required stdout path.
+        let dev = try captured("running"), pid = 51739
+        let production = dev.split(separator: "\n", omittingEmptySubsequences: false).filter {
+            let line = $0.trimmingCharacters(in: .whitespaces)
+            return !line.hasPrefix("stdout path = ") && !line.hasPrefix("stderr path = ") && !line.hasPrefix("working directory = ")
+        }.joined(separator: "\n").replacingOccurrences(of: "com.nikui.app.dev", with: "com.nikui.app")
+        #expect(!production.contains("stdout path"))
+        let identity = try #require(ServiceOwner.registrationIdentity(job: production))
+        #expect(identity != ServiceOwner.registrationIdentity(job: dev))
+        #expect(ServiceOwner.matchesControl(job: production, executable: program, controlPID: pid, peerPID: pid,
+            appID: "com.nikui.app", processPath: { $0 == pid ? program : nil }))
+        #expect(ServiceOwner.registrationIdentity(job: production + "\n\tstdout path = /a\n\tstdout path = /b\n") == nil)
+    }
     @Test func stoppedRemovalRequiresTheSameProvedPackageAndLoadedRegistration() throws {
         let job = try captured("stopped"), identity = try #require(ServiceOwner.registrationIdentity(job: job))
         #expect(ServiceOwner.matchesStoppedRegistration(job: job, executable: program, recordedExecutable: program,

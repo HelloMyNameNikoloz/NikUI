@@ -72,10 +72,14 @@ public struct ServiceOwner: Equatable {
     /// executable proof (or our own successful new registration), never enabled
     /// status alone. A restart increments runs and requires fresh proof.
     public static func registrationIdentity(job: String) -> String? {
-        func value(_ pattern: String) -> String? {
+        // `optional`: the production agent plist has no StandardOutPath, so
+        // launchd prints no "stdout path" line; DEV's plist does. Absent is a
+        // fixed marker; more than one line is still refused.
+        func value(_ pattern: String, optional: Bool = false) -> String? {
             guard let regex = try? NSRegularExpression(pattern: pattern),
                   regex.numberOfCaptureGroups == 1 else { return nil }
             let matches = regex.matches(in: job, range: NSRange(job.startIndex..., in: job))
+            if optional && matches.isEmpty { return "-" }
             guard matches.count == 1, let range = Range(matches[0].range(at: 1), in: job) else { return nil }
             return String(job[range])
         }
@@ -84,7 +88,7 @@ public struct ServiceOwner: Equatable {
                       value("(?m)^\\s*runs = ([0-9]+)$"),
                       value("(?m)^\\s*parent bundle identifier = (.+)$"),
                       value("(?m)^\\s*parent bundle version = (.+)$"),
-                      value("(?m)^\\s*stdout path = (.+)$")]
+                      value("(?m)^\\s*stdout path = (.+)$", optional: true)]
         guard fields.allSatisfy({ $0 != nil }) else { return nil }
         return fields.compactMap { $0 }.joined(separator: "\n")
     }
